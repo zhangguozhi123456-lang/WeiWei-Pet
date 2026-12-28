@@ -1,0 +1,67 @@
+name: Windows 打包与发行草稿
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref_name != 'v1.0.0' && github.event.repository.fork == false
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      PYTHONUTF8: "1"
+      GH_NO_UPDATE_NOTIFIER: "1"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 核对标签、版本和说明
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          if ($v -notmatch '^\d+\.\d+\.\d+$' -or "v$v" -ne $env:GITHUB_REF_NAME) { throw "Wrong version" }
+          if (!(Test-Path -LiteralPath "releases/v$v.md")) { throw "Release notes missing" }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: 安装开发依赖
+        run: |
+          python -m pip install --only-binary=:all: -r requirements.txt
+      - name: 恢复清单指定的已发布素材
+        run: python tools/restore_media.py --repository "$env:GITHUB_REPOSITORY"
+      - name: 检查运行环境
+        run: python -B silk.py --check
+      - name: 运行单元测试
+        run: python -B -m unittest discover -s tests
+      - name: 安装已校验的 NSIS 并生成绿色包和安装包
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "nsis.zip"
+          $url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive -UserAgent "WeiWei Pet"
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne "c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1") { throw "NSIS verification failed" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          $env:MAKENSIS = Join-Path $env:RUNNER_TEMP "nsis-3.11\makensis.exe"
+          ./packaging/build.ps1
+      - name: 运行解压后的程序自检
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP "portable"
+          Expand-Archive -LiteralPath "dist/WeiWei-Pet-Windows-Portable.zip" -DestinationPath $target
+          $exe = Join-Path $target "WeiWei-Pet\WeiWei-Pet.exe"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          foreach ($option in @("--check","--selftest")) {
+            $p = Start-Process -FilePath $exe -WindowStyle Hidden -ArgumentList $option -PassThru -Wait
+            if ($p.ExitCode -ne 0) { throw "Selftest failed" }
+          }
+      - name: 生成发行草稿，保留发布前人工核对
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME --draft --verify-tag --title "薇薇姐桌面宠物 $env:GITHUB_REF_NAME" --notes-file "releases/$env:GITHUB_REF_NAME.md" dist/WeiWei-Pet-Windows-Setup.exe dist/WeiWei-Pet-Windows-Portable.zip dist/SHA256SUMS.txt
